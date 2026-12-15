@@ -1,9 +1,9 @@
 # LeetSync
 
-Archive the newest accepted LeetCode submission per problem and language. The default workflow syncs Java and Python 3, scanning the latest 20 attempts every three hours starting at 00:00 UTC (05:30 IST). Each changed problem and language gets its own commit. Two repositories keep the automation separate from your answers.
+Archive the newest accepted LeetCode submission per problem and language. The default workflow syncs Java, Python 3 and Scala, scanning all available attempts every three hours starting at 00:00 UTC (05:30 IST). Each changed problem and language gets its own commit. Two repositories keep the automation separate from your answers.
 
 - **Automation repository** contains this project and runs GitHub Actions. Its built-in token has read-only access.
-- **Solutions repository** receives `java/`, `python3/`, `sync_state.json` and all solution commits. The workflow pushes once per changed run to its default branch unless configured otherwise.
+- **Solutions repository** receives `java/`, `python3/`, `scala/`, `sync_state.json` and all solution commits. The workflow pushes once per changed run to its default branch unless configured otherwise.
 
 ## Start the workflow
 
@@ -43,12 +43,12 @@ For scheduled runs, use **Settings → Secrets and variables → Actions → Var
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `TARGET_LANGUAGES` | `java,python3` | Comma-separated LeetCode slugs. See `LANGUAGES` in [the script](scripts/sync_leetcode.py) for all mappings. |
-| `LOOKBACK_LIMIT` | `20` | Use `all` for full history or a positive number of recent attempts across **all** languages and statuses. Requests use pages of up to 20. |
+| `TARGET_LANGUAGES` | `java,python3,scala` | Comma-separated LeetCode slugs. See `LANGUAGES` in [the script](scripts/sync_leetcode.py) for all mappings. |
+| `LOOKBACK_LIMIT` | `all` | Use `all` for full history or a positive number of recent attempts across **all** languages and statuses. Requests use pages of up to 20. |
 
-For a manual sync, open **Actions → LeetCode sync → Run workflow**, choose the automation branch, enter `target_language` and `lookback_limit`, then click **Run workflow**. The form defaults to `java,python3` and `all`. Nonempty inputs override repository variables for that run. Scheduled runs use the default automation branch. All triggers use the same configured destination. The previous singular `TARGET_LANGUAGE` repository variable is no longer used by the workflow.
+For a manual sync, open **Actions → LeetCode sync → Run workflow**, choose the automation branch, enter `target_language` and `lookback_limit`, then click **Run workflow**. The form defaults to `java,python3,scala` and `all`. Nonempty inputs override repository variables for that run. Scheduled runs use the default automation branch. All triggers use the same configured destination. The previous singular `TARGET_LANGUAGE` repository variable is no longer used by the workflow.
 
-Use `all` for the first import and after missed runs. Workflow file pushes also scan all available history. Scheduled runs use the repository limit or 20. The log counts all attempts, distinct accepted problems overall and distinct accepted problems per language. A problem solved in both languages contributes one to the overall count and one to each language count. Large imports can take time because requests are spaced at least 1.5 seconds apart.
+Use `all` for the first import and after missed runs. Workflow file pushes also scan all available history. Scheduled runs default to full history. If you previously set repository variables, update `TARGET_LANGUAGES` to `java,python3,scala` and `LOOKBACK_LIMIT` to `all`, or remove those overrides. The log counts all attempts, distinct accepted problems overall and distinct accepted problems per language. A problem solved in all three languages contributes one to the overall count and one to each language count. Large imports can take time because requests are spaced at least 1.5 seconds apart.
 
 ## Preview locally
 
@@ -61,7 +61,7 @@ python -m pip install -r requirements.txt
 read -rsp 'LEETCODE_SESSION cookie: ' LEETCODE_SESSION && echo
 read -rsp 'csrftoken cookie: ' LEETCODE_CSRF_TOKEN && echo
 export LEETCODE_SESSION LEETCODE_CSRF_TOKEN
-export TARGET_LANGUAGE=java,python3 LOOKBACK_LIMIT=20
+export TARGET_LANGUAGE=java,python3,scala LOOKBACK_LIMIT=all
 python scripts/sync_leetcode.py --destination ../destination --dry-run
 unset LEETCODE_SESSION LEETCODE_CSRF_TOKEN
 ```
@@ -78,7 +78,7 @@ For example, if you solved Two Sum in Java on December 1, 8 and 14, a first impo
 
 - The first sync of Two Sum creates `java/#1 - TwoSum.java` and updates the root `sync_state.json` in the same commit, titled `feat(leetcode): add #1 - TwoSum (java)`.
 - A later acceptance replaces that file in a `refactor(leetcode): update #1 - TwoSum (java)` commit. The message records both submission IDs. If the title changes, the old tracked filename is removed in that commit.
-- State is created on the first change and keyed by language and problem number. Keep it under version control. A Python 3 acceptance for the same problem is saved separately as `python3/#1 - TwoSum.py`.
+- State is created on the first change and keyed by language and problem number. Keep it under version control. A Python 3 acceptance for the same problem is saved separately as `python3/#1 - TwoSum.py`. A Scala acceptance creates `scala/#1 - TwoSum.scala`.
 - Missing performance figures appear as `N/A`. Submission times are UTC in headers and commit bodies. Git commit dates reflect the sync time.
 
 ## Troubleshooting
