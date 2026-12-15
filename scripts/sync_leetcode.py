@@ -453,10 +453,10 @@ def main():
     os.chdir(destination)
     languages = list(
         dict.fromkeys(
-            part.strip() for part in os.getenv("TARGET_LANGUAGE", "java,python3").split(",")
+            part.strip() for part in os.getenv("TARGET_LANGUAGE", "java,python3,scala").split(",")
         )
     )
-    limit = os.getenv("LOOKBACK_LIMIT", "20").strip()
+    limit = os.getenv("LOOKBACK_LIMIT", "all").strip()
     if any(lang not in LANGUAGES for lang in languages):
         raise SyncError("Unknown TARGET_LANGUAGE entry. Choose from " + ", ".join(sorted(LANGUAGES)))
     if limit.lower() == "all":
