@@ -1,6 +1,10 @@
 """Sync the latest accepted LeetCode solutions. The workflow handles pushing."""
 
+import argparse
+import json
+import os
 import re
+import subprocess
 import sys
 import time
 from dataclasses import dataclass
@@ -9,6 +13,8 @@ from pathlib import Path
 
 import requests
 
+ROOT = Path(__file__).resolve().parents[1]
+STATE = Path("sync_state.json")
 SOLUTIONS = Path("solutions")
 BASE = "https://leetcode.com"
 AUTH_ERROR = (
@@ -276,3 +282,67 @@ def collect(api, lang, limit):
         if number not in latest or solution.order > latest[number].order:
             latest[number] = solution
     return sorted(latest.values(), key=lambda solution: solution.order)
+
+
+def git(*args):
+    return subprocess.run(["git", *args], check=True, text=True, stdout=subprocess.PIPE).stdout
+
+
+def sync(api, lang, limit, dry_run):
+    if STATE.is_symlink() or SOLUTIONS.is_symlink():
+        raise SyncError("Refusing to write through a symlink.")
+    state = json.loads(STATE.read_text(encoding="utf-8")) if STATE.exists() else {}
+    records = state.setdefault(lang, {})
+    changes = []
+    for solution in collect(api, lang, limit):
+        old = records.get(solution.number)
+        path = solution.path
+        if old is not None:
+            old_id = int(old["submission_id"])
+            if solution.submission_id == old_id or solution.order <= (
+                int(old["timestamp"]),
+                old_id,
+            ):
+                continue
+            if old["file_path"] != str(filename(solution.number, old["title"], lang)):
+                raise SyncError(f"Unexpected stored path for #{solution.number}. Check {STATE}.")
+        prior = Path(old["file_path"]) if old else None
+        if any(
+            entry["file_path"] == str(path)
+            for key, group in state.items()
+            if key != lang
+            for entry in group.values()
+        ):
+            raise SyncError(f"Another language already owns {path}. Use a separate branch.")
+        if path.is_symlink() or (path != prior and path.exists()) or (prior and prior.is_symlink()):
+            raise SyncError(f"Refusing to overwrite an unmanaged file or symlink for {path}.")
+        content, message = solution.render(old)
+        changes.append((solution, prior, content, message))
+
+    if not changes:
+        print(f"No new or updated accepted submissions for {lang}.")
+        return
+    if dry_run:
+        for solution, _, _, message in changes:
+            print(f"[dry-run] {solution.path}\n{message}")
+        return
+    if Path.cwd() == ROOT or Path(git("rev-parse", "--show-toplevel").strip()) != Path.cwd():
+        raise SyncError("Choose the root of a separate solutions checkout with --destination.")
+    if git("diff", "--cached", "--name-only") or git(
+        "status", "--porcelain", "--", str(STATE), str(SOLUTIONS)
+    ):
+        raise SyncError(
+            "Commit or stash staged changes and local edits to solutions or state first."
+        )
+    SOLUTIONS.mkdir(exist_ok=True)
+    for solution, prior, content, message in changes:
+        paths = [str(STATE), str(solution.path)]
+        solution.path.write_text(content, encoding="utf-8", newline="")
+        if prior and prior != solution.path and prior.exists():
+            prior.unlink()
+            paths.append(str(prior))
+        records[solution.number] = solution.record()
+        STATE.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        git("add", "--", *paths)
+        git("commit", "-m", message, "--", *paths)
+        print(message.splitlines()[0])
