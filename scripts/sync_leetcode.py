@@ -3,14 +3,47 @@
 import re
 import sys
 import time
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
 
 import requests
 
+SOLUTIONS = Path("solutions")
 BASE = "https://leetcode.com"
 AUTH_ERROR = (
     "LeetCode authentication failed or returned an empty response. Refresh "
     "LEETCODE_SESSION and LEETCODE_CSRF_TOKEN in GitHub Secrets."
 )
+LANGUAGES = {
+    "cpp": (".cpp", "//"),
+    "java": (".java", "//"),
+    "c": (".c", "//"),
+    "python": (".py", "#"),
+    "python3": (".py", "#"),
+    "pandas": (".py", "#"),
+    "csharp": (".cs", "//"),
+    "javascript": (".js", "//"),
+    "typescript": (".ts", "//"),
+    "golang": (".go", "//"),
+    "rust": (".rs", "//"),
+    "kotlin": (".kt", "//"),
+    "swift": (".swift", "//"),
+    "scala": (".scala", "//"),
+    "ruby": (".rb", "#"),
+    "php": (".php", "//"),
+    "dart": (".dart", "//"),
+    "elixir": (".ex", "#"),
+    "erlang": (".erl", "%"),
+    "racket": (".rkt", ";;"),
+    "bash": (".sh", "#"),
+    "shell": (".sh", "#"),
+    "mysql": (".sql", "--"),
+    "mssql": (".sql", "--"),
+    "oraclesql": (".sql", "--"),
+    "postgresql": (".sql", "--"),
+    "pythondata": (".py", "#"),
+}
 DETAILS = """
 query submissionDetails($submissionId: Int!) {
   submissionDetails(submissionId: $submissionId) {
@@ -122,3 +155,124 @@ class LeetCode:
             lastkey = page.get("last_key") or page.get("lastKey")
             if not page.get("has_next", page.get("hasNext", len(rows) == size)):
                 break
+
+
+def pascal(title):
+    words = re.findall(r"[A-Za-z0-9]+", title.replace("'", "").replace("’", ""))
+    name = "".join(word[0].upper() + word[1:] for word in words)
+    if not name:
+        raise SyncError("Problem title has no usable filename characters.")
+    return name
+
+
+def filename(number, title, lang):
+    return SOLUTIONS / f"#{number} - {pascal(title)}{LANGUAGES[lang][0]}"
+
+
+def metric(details, key):
+    display = details.get(key + "Display") or "N/A"
+    percentile = details.get(key + "Percentile")
+    beats = "N/A" if percentile is None else f"{float(percentile):.2f}%"
+    return f"{display} (beats {beats})"
+
+
+@dataclass
+class Solution:
+    number: str
+    title: str
+    slug: str
+    difficulty: str
+    language: str
+    submission_id: int
+    timestamp: int
+    details: dict
+
+    @property
+    def order(self):
+        return self.timestamp, self.submission_id
+
+    @property
+    def path(self):
+        return filename(self.number, self.title, self.language)
+
+    def record(self):
+        return {
+            "title": self.title,
+            "slug": self.slug,
+            "file_path": str(self.path),
+            "submission_id": str(self.submission_id),
+            "timestamp": self.timestamp,
+        }
+
+    def render(self, previous):
+        date = datetime.fromtimestamp(self.timestamp, UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+        url = f"{BASE}/problems/{self.slug}/"
+        runtime, memory = metric(self.details, "runtime"), metric(self.details, "memory")
+        problem = f"#{self.number} - {self.title}"
+        lines = [
+            f"Problem: {problem}",
+            f"Difficulty: {self.difficulty}",
+            f"Language: {self.language}",
+            f"Runtime: {runtime}",
+            f"Memory: {memory}",
+            f"Submission ID: {self.submission_id}",
+            f"Submitted At: {date}",
+            f"URL: {url}",
+        ]
+        if any(len(line.splitlines()) != 1 or "\n" in line or "\r" in line for line in lines):
+            raise SyncError("Unexpected multiline submission metadata.")
+        prefix = LANGUAGES[self.language][1]
+        header = "\n".join(f"{prefix} {line}" for line in lines)
+        code = self.details["code"]
+        # Keep language directives before comments where the interpreter requires it.
+        first = ""
+        if code.startswith(("#!", "#lang ", "<?php\n", "<?php\r\n")):
+            first, _, code = code.partition("\n")
+            first += "\n"
+        if self.language == "php" and not first:
+            header = "<?php\n" + header + "\n?>"
+        content = first + header + "\n\n" + code
+
+        action = "refactor(leetcode): update" if previous else "feat(leetcode): add"
+        ids = f"{previous['submission_id']} -> " if previous else ""
+        message = (
+            f"{action} {self.path.stem} ({self.language})\n\n"
+            f"- Problem: {problem} ({self.difficulty})\n"
+            f"- Language: {self.language}\n"
+            f"- Runtime: {runtime} | Memory: {memory}\n"
+            f"- Submission ID: {ids}{self.submission_id}\n"
+            f"- Submitted At: {date}\n"
+            f"- URL: [{url}]({url})\n"
+        )
+        return content, message
+
+
+def collect(api, lang, limit):
+    questions, latest = {}, {}
+    for row in api.recent(limit):
+        if row.get("statusDisplay", row.get("status_display")) != "Accepted" or row["lang"] != lang:
+            continue
+        slug = row.get("title_slug") or row["titleSlug"]
+        sid = int(row["id"])
+        if slug not in questions:
+            questions[slug] = api.graphql(QUESTION, "question", titleSlug=slug)
+        q = questions[slug]
+        number = str(int(q["questionFrontendId"]))
+        if not re.fullmatch(r"[a-z0-9-]+", q["titleSlug"]) or int(number) <= 0 or sid <= 0:
+            raise SyncError("Invalid LeetCode problem or submission identifier.")
+        details = api.graphql(DETAILS, "submissionDetails", submissionId=sid)
+        if not isinstance(details.get("code"), str) or not details["code"].strip():
+            raise SyncError(AUTH_ERROR)
+        solution = Solution(
+            number,
+            q["title"],
+            q["titleSlug"],
+            q["difficulty"],
+            lang,
+            sid,
+            int(details["timestamp"]),
+            details,
+        )
+        if number not in latest or solution.order > latest[number].order:
+            latest[number] = solution
+    return sorted(latest.values(), key=lambda solution: solution.order)
