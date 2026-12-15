@@ -186,6 +186,27 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(sync.git("rev-parse", "HEAD"), head)
         self.assertEqual(sync.git("status", "--porcelain"), "")
 
+    def test_multiple_languages(self):
+        self.rows = [
+            row(101, lang="cpp"), row(102, lang="java"), row(103, lang="python3"),
+            row(99, lang="java"), row(104, lang="python3", status="Wrong Answer"),
+        ]
+        sync.sync(self.api, ["cpp", "java", "python3"], 20, False)
+        state = json.loads(sync.STATE.read_text())
+        self.assertEqual(
+            {lang: entries["1"]["submission_id"] for lang, entries in state.items()},
+            {"cpp": "101", "java": "102", "python3": "103"},
+        )
+        self.assertEqual(
+            {p.name for p in sync.SOLUTIONS.iterdir()},
+            {"#1 - TwoSum.cpp", "#1 - TwoSum.java", "#1 - TwoSum.py"},
+        )
+        self.assertEqual(sync.git("rev-list", "--count", "HEAD").strip(), "4")
+        self.assertIn("(python3)", sync.git("log", "-1", "--format=%s"))
+        head = sync.git("rev-parse", "HEAD")
+        sync.sync(self.api, ["cpp", "java", "python3"], 20, False)
+        self.assertEqual(sync.git("rev-parse", "HEAD"), head)
+
     def test_retry_and_expiry(self):
         self.session.request.side_effect = [response({}, 429), response({}, 502), response({}, 403)]
         with self.assertRaisesRegex(sync.SyncError, "LEETCODE_SESSION and LEETCODE_CSRF_TOKEN"):
