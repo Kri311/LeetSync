@@ -112,11 +112,12 @@ class LeetCode:
                 reason = "network error"
             else:
                 status = response.status_code
-                if status in (401, 403) or 300 <= status < 400:
-                    hint = " Access may also be restricted for this runner." if status == 403 else ""
-                    raise SyncError(f"LeetCode {path} returned HTTP {status}.{hint} {AUTH_ERROR}")
-                if status == 429 or status >= 500:
+                if status == 401 or 300 <= status < 400:
+                    raise SyncError(f"LeetCode {path} returned HTTP {status}. {AUTH_ERROR}")
+                if status == 403 or status == 429 or status >= 500:
                     reason = f"HTTP {status}"
+                    if status == 403:
+                        reason += " (access may be temporarily restricted for this runner)"
                     retry = response.headers.get("Retry-After", "")
                     if retry.isdigit():
                         self.delay = max(self.delay, int(retry))
@@ -137,7 +138,11 @@ class LeetCode:
                                 raise SyncError(f"LeetCode {path} reported signed out. {AUTH_ERROR}")
                             return body
             if attempt == 3:
-                hint = f" {AUTH_ERROR}" if "content" in reason or "JSON" in reason else ""
+                hint = (
+                    f" {AUTH_ERROR}"
+                    if "content" in reason or "JSON" in reason or reason.startswith("HTTP 403")
+                    else ""
+                )
                 raise SyncError(f"LeetCode {path} failed after four attempts ({reason}).{hint}")
             self.delay = max(self.delay, 2 ** (attempt + 1))
             print(f"LeetCode {reason}, retrying in {self.delay}s.", file=sys.stderr)

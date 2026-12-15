@@ -83,7 +83,7 @@ For example, if you solved Two Sum in C++ on December 1, 8 and 14, a first impor
 
 ## Troubleshooting
 
-- **Authentication failure** — Sign in again and replace both secrets from the same session. HTTP 401/403, login redirects and missing private data stop the run. An empty submission list triggers a separate sign-in check so a valid empty account can finish successfully.
-- **Rate limit or server error** — The script retries HTTP 429, 5xx and network failures up to three times with exponential backoff. Retry later if the service remains unavailable. LeetCode's website endpoints can change or block hosted runners.
+- **Authentication failure** — Sign in again and replace both secrets from the same session. HTTP 401, persistent 403 responses after retries, login redirects and missing private data stop the run. An empty submission list triggers a separate sign-in check so a valid empty account can finish successfully.
+- **Rate limit or server error** — The script retries HTTP 403, 429, 5xx and network failures up to three times with exponential backoff. A 403 can be a temporary restriction on hosted runners; refresh the session secrets if it persists. Retry later if the service remains unavailable. LeetCode's website endpoints can change or block hosted runners.
 - **Push rejected** — Check branch rules and token permissions. If another push moved the branch, rerun on the latest branch with a sufficient lookback. The workflow never force-pushes.
 - **No changes** — Check the language slug and lookback window. A successful run with no newer matches exits with code 0 and skips the push.

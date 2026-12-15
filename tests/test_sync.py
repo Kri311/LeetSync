@@ -211,10 +211,33 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(sync.git("rev-parse", "HEAD"), head)
 
     def test_retry_and_expiry(self):
-        self.session.request.side_effect = [response({}, 429), response({}, 502), response({}, 403)]
+        self.session.request.side_effect = [
+            response({}, 429),
+            response({}, 502),
+            response({}, 403),
+            response({}, 403),
+        ]
         with self.assertRaisesRegex(sync.SyncError, "LEETCODE_SESSION and LEETCODE_CSRF_TOKEN"):
             list(self.api.recent(20))
-        self.assertEqual([call.args[0] for call in self.sleep.call_args_list], [2, 4])
+        self.assertEqual([call.args[0] for call in self.sleep.call_args_list], [2, 4, 8])
+
+    def test_temporary_forbidden_response_is_retried(self):
+        self.session.request.side_effect = [
+            response({}, 403),
+            response({"data": {"userStatus": {"isSignedIn": True}}}),
+        ]
+        self.api.check_session()
+        self.assertEqual(self.session.request.call_count, 2)
+        self.assertEqual([call.args[0] for call in self.sleep.call_args_list], [2])
+
+    def test_persistent_forbidden_response_fails_after_retries(self):
+        self.session.request.side_effect = [response({}, 403)] * 4
+        with self.assertRaisesRegex(
+            sync.SyncError, "failed after four attempts \\(HTTP 403.*LEETCODE_SESSION"
+        ):
+            self.api.check_session()
+        self.assertEqual(self.session.request.call_count, 4)
+        self.assertEqual([call.args[0] for call in self.sleep.call_args_list], [2, 4, 8])
 
     def test_retry_empty_response_and_rotated_csrf(self):
         def replies(*args, **kwargs):
