@@ -13,7 +13,7 @@ on:
         description: Comma-separated LeetCode language slugs
         type: string
         required: false
-        default: 'java,python3'
+        default: 'java,python3,scala'
       lookback_limit:
         description: 'Use all for full history or enter a number of recent attempts'
         type: string
@@ -94,8 +94,8 @@ jobs:
         env:
           LEETCODE_SESSION: ${{ secrets.LEETCODE_SESSION }}
           LEETCODE_CSRF_TOKEN: ${{ secrets.LEETCODE_CSRF_TOKEN }}
-          TARGET_LANGUAGE: ${{ inputs.target_language || vars.TARGET_LANGUAGES || 'java,python3' }}
-          LOOKBACK_LIMIT: ${{ inputs.lookback_limit || (github.event_name == 'push' && 'all') || vars.LOOKBACK_LIMIT || '20' }}
+          TARGET_LANGUAGE: ${{ inputs.target_language || vars.TARGET_LANGUAGES || 'java,python3,scala' }}
+          LOOKBACK_LIMIT: ${{ inputs.lookback_limit || (github.event_name == 'push' && 'all') || vars.LOOKBACK_LIMIT || 'all' }}
         run: python automation/scripts/sync_leetcode.py --destination destination
 
       - name: Push new solution commits
