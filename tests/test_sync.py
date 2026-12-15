@@ -101,7 +101,7 @@ class SyncTests(unittest.TestCase):
         sync.git("push", "-q", "origin", "HEAD:refs/heads/main")
         self.assertEqual(
             sync.git("ls-tree", "-r", "--name-only", "origin/main").splitlines(),
-            ["solutions/#1 - TwoSum.cpp", "sync_state.json"],
+            ["cpp/#1 - TwoSum.cpp", "sync_state.json"],
         )
         self.assertEqual(sync.git("-C", str(self.source), "status", "--porcelain"), "")
         self.assertEqual(sync.git("-C", str(self.source), "branch", "--list"), "")
@@ -124,7 +124,7 @@ class SyncTests(unittest.TestCase):
         )
         sync.sync(self.api, "cpp", 21, True)
         self.assertFalse(sync.STATE.exists())
-        self.assertFalse(sync.SOLUTIONS.exists())
+        self.assertFalse(Path("cpp").exists())
         sync.sync(self.api, "cpp", 21, False)
         self.assertEqual(
             sync.git("log", "-2", "--format=%s").splitlines(),
@@ -134,7 +134,7 @@ class SyncTests(unittest.TestCase):
             ],
         )
         self.assertEqual(list(json.loads(sync.git("show", "HEAD~:sync_state.json"))["cpp"]), ["42"])
-        path = Path("solutions/#1 - TwoSum.cpp")
+        path = Path("cpp/#1 - TwoSum.cpp")
         self.assertTrue(path.read_text().endswith("// code 10\n"))
         head = sync.git("rev-parse", "HEAD")
         sync.sync(self.api, "cpp", 21, False)
@@ -168,14 +168,14 @@ class SyncTests(unittest.TestCase):
         }
         self.rows = [row(900)] + [row(i, lang="java") for i in range(19)] + [row(100)]
         sync.sync(self.api, "cpp", 21, False)
-        path = Path("solutions/#1 - TwoSum.cpp")
+        path = Path("cpp/#1 - TwoSum.cpp")
         self.assertIn("2026-01-01 00:01:00 UTC", path.read_text())
         self.assertTrue(path.read_text().endswith("// code 100\n"))
         self.assertEqual(sync.git("rev-list", "--count", "HEAD").strip(), "2")
 
         self.rows = [row(200), row(100), row(900)]
         sync.sync(self.api, "cpp", 20, False)
-        self.assertEqual(list(sync.SOLUTIONS.iterdir()), [path])
+        self.assertEqual(list(Path("cpp").iterdir()), [path])
         self.assertTrue(path.read_text().endswith("// code 200\n"))
         self.assertIn("100 -> 200", sync.git("log", "-1", "--format=%B"))
         record = json.loads(sync.STATE.read_text())["cpp"]["1"]
@@ -201,7 +201,7 @@ class SyncTests(unittest.TestCase):
             {"cpp": "101", "java": "102", "python3": "103"},
         )
         self.assertEqual(
-            {p.name for p in sync.SOLUTIONS.iterdir()},
+            {p.name for lang in state for p in Path(lang).iterdir()},
             {"#1 - TwoSum.cpp", "#1 - TwoSum.java", "#1 - TwoSum.py"},
         )
         self.assertEqual(sync.git("rev-list", "--count", "HEAD").strip(), "4")
@@ -247,9 +247,45 @@ class SyncTests(unittest.TestCase):
                 with self.assertRaisesRegex(sync.SyncError, "Refresh"):
                     list(self.api.recent(20))
 
-    def test_conflicting_extension(self):
-        self.rows = [row(1, lang="python3")]
-        sync.sync(self.api, "python3", 20, False)
-        self.rows = [row(2, lang="python")]
-        with self.assertRaisesRegex(sync.SyncError, "already owns"):
-            sync.sync(self.api, "python", 20, False)
+    def test_shared_extension_uses_separate_directories(self):
+        self.rows = [row(1, lang="python3"), row(2, lang="python")]
+        sync.sync(self.api, ["python3", "python"], 20, False)
+        for language in ("python", "python3"):
+            self.assertTrue(Path(language, "#1 - TwoSum.py").is_file())
+
+    def test_all_history_and_legacy_migration(self):
+        self.rows = [row(110, lang="java")]
+        sync.sync(self.api, "java", 20, False)
+        current = Path("java/#1 - TwoSum.java")
+        original = current.read_bytes()
+        legacy = Path("solutions") / current.name
+        legacy.parent.mkdir()
+        current.rename(legacy)
+        state = json.loads(sync.STATE.read_text())
+        state["java"]["1"]["file_path"] = str(legacy)
+        sync.STATE.write_text(json.dumps(state))
+        sync.git("add", "--", "solutions", "java", "sync_state.json")
+        sync.git("commit", "-m", "simulate previous layout")
+        self.rows += [row(i, lang="java", status="Wrong Answer") for i in range(40)]
+        self.rows += [row(51, "trapping-rain-water", lang="python3")]
+        with (
+            patch("sys.argv", ["sync_leetcode.py", "--destination", str(self.destination)]),
+            patch.dict(os.environ, {"TARGET_LANGUAGE": "java,python3", "LOOKBACK_LIMIT": "all"}),
+            patch.object(sync, "LeetCode", return_value=self.api),
+        ):
+            sync.main()
+        self.assertFalse(legacy.exists())
+        self.assertEqual(current.read_bytes(), original)
+        self.assertTrue(Path("python3/#42 - TrappingRainWater.py").exists())
+        state = json.loads(sync.STATE.read_text())
+        self.assertEqual(state["java"]["1"]["file_path"], str(current))
+        self.assertEqual(state["python3"]["42"]["submission_id"], "51")
+        head = sync.git("rev-parse", "HEAD")
+        sync.sync(self.api, ["java", "python3"], None, False)
+        self.assertEqual(sync.git("rev-parse", "HEAD"), head)
+
+    def test_repeated_page_stops_full_import(self):
+        page = response({"submissions_dump": [row(1)], "has_next": True})
+        self.session.request.side_effect = [page, page]
+        with self.assertRaisesRegex(sync.SyncError, "Repeated submissions page"):
+            list(self.api.recent(None))
