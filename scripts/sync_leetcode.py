@@ -171,8 +171,9 @@ class LeetCode:
 
     def recent(self, limit):
         offset, lastkey = 0, None
-        while offset < limit:
-            size = min(20, limit - offset)
+        seen = set()
+        while limit is None or offset < limit:
+            size = 20 if limit is None else min(20, limit - offset)
             params = {"offset": offset, "limit": size}
             if lastkey:
                 params["lastkey"] = lastkey
@@ -185,10 +186,14 @@ class LeetCode:
                 # An authenticated account can legitimately have no submissions.
                 self.check_session()
                 break
+            ids = {str(row["id"]) for row in rows[:size]}
+            if not ids - seen:
+                raise SyncError(f"Repeated submissions page at offset {offset}. Import incomplete.")
+            seen.update(ids)
             yield from rows[:size]
             offset += len(rows)
-            lastkey = page.get("last_key") or page.get("lastKey")
-            if not page.get("has_next", page.get("hasNext", len(rows) == size)):
+            lastkey = page.get("last_key") or page.get("lastKey") or page.get("lastkey")
+            if not page.get("has_next", page.get("hasNext", True)):
                 break
 
 
@@ -201,7 +206,7 @@ def pascal(title):
 
 
 def filename(number, title, lang):
-    return SOLUTIONS / f"#{number} - {pascal(title)}{LANGUAGES[lang][0]}"
+    return Path(lang) / f"#{number} - {pascal(title)}{LANGUAGES[lang][0]}"
 
 
 def metric(details, key):
@@ -318,13 +323,40 @@ def git(*args):
     return subprocess.run(["git", *args], check=True, text=True, stdout=subprocess.PIPE).stdout
 
 
+def legacy_moves(state, languages):
+    moves = []
+    for language in languages:
+        for number, record in state.get(language, {}).items():
+            if not number.isdecimal():
+                raise SyncError(f"Invalid problem number in {STATE}.")
+            target = filename(number, record["title"], language)
+            source = Path(record["file_path"])
+            if source == target:
+                continue
+            if source != SOLUTIONS / target.name or source.is_symlink() or not source.is_file():
+                raise SyncError(f"Unexpected or missing legacy file for #{number} ({language}).")
+            if target.exists() or target.is_symlink():
+                raise SyncError(f"Refusing to overwrite {target} during migration.")
+            moves.append((record, source, target))
+    return moves
+
+
+def commit_files(state, paths, message):
+    STATE.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    git("add", "--", str(STATE), *paths)
+    git("commit", "-m", message, "--", str(STATE), *paths)
+    print(message.splitlines()[0])
+
+
 def sync(api, lang, limit, dry_run):
     languages = [lang] if isinstance(lang, str) else lang
-    if STATE.is_symlink() or SOLUTIONS.is_symlink():
+    if any(path.is_symlink() for path in [STATE, SOLUTIONS, *map(Path, languages)]):
         raise SyncError("Refusing to write through a symlink.")
     state = json.loads(STATE.read_text(encoding="utf-8")) if STATE.exists() else {}
+    moves = legacy_moves(state, languages)
     changes = []
     rows = list(api.recent(limit))
+    print(f"Scanned {len(rows)} attempts (limit: {limit or 'all'}).")
     questions = {}
     solutions = sorted(
         (
@@ -334,6 +366,10 @@ def sync(api, lang, limit, dry_run):
         ),
         key=lambda solution: solution.order,
     )
+    print(f"Distinct qualifying problems: {len({s.number for s in solutions})}")
+    for language in languages:
+        count = sum(s.language == language for s in solutions)
+        print(f"{language}: {count} distinct accepted problems in scan.")
     planned_paths = {}
     for solution in solutions:
         lang = solution.language
@@ -347,9 +383,7 @@ def sync(api, lang, limit, dry_run):
                 old_id,
             ):
                 continue
-            if old["file_path"] != str(filename(solution.number, old["title"], lang)):
-                raise SyncError(f"Unexpected stored path for #{solution.number}. Check {STATE}.")
-        prior = Path(old["file_path"]) if old else None
+        prior = filename(solution.number, old["title"], lang) if old else None
         if any(
             entry["file_path"] == str(path)
             for key, group in state.items()
@@ -365,33 +399,41 @@ def sync(api, lang, limit, dry_run):
         content, message = solution.render(old)
         changes.append((solution, prior, content, message))
 
-    if not changes:
+    if not changes and not moves:
         print(f"No new or updated accepted submissions for {', '.join(languages)}.")
         return
     if dry_run:
+        for _, source, target in moves:
+            print(f"[dry-run] Move {source} to {target}")
         for solution, _, _, message in changes:
             print(f"[dry-run] {solution.path}\n{message}")
         return
     if Path.cwd() == ROOT or Path(git("rev-parse", "--show-toplevel").strip()) != Path.cwd():
         raise SyncError("Choose the root of a separate solutions checkout with --destination.")
     if git("diff", "--cached", "--name-only") or git(
-        "status", "--porcelain", "--", str(STATE), str(SOLUTIONS)
+        "status", "--porcelain", "--", str(STATE), str(SOLUTIONS), *languages
     ):
         raise SyncError(
             "Commit or stash staged changes and local edits to solutions or state first."
         )
-    SOLUTIONS.mkdir(exist_ok=True)
+    if moves:
+        moved = []
+        for record, source, target in moves:
+            target.parent.mkdir(exist_ok=True)
+            source.rename(target)
+            record["file_path"] = str(target)
+            moved.extend([str(source), str(target)])
+        commit_files(state, moved, "refactor(leetcode): organize existing solutions by language")
     for solution, prior, content, message in changes:
-        paths = [str(STATE), str(solution.path)]
+        solution.path.parent.mkdir(exist_ok=True)
+        paths = [str(solution.path)]
         solution.path.write_text(content, encoding="utf-8", newline="")
         if prior and prior != solution.path and prior.exists():
             prior.unlink()
             paths.append(str(prior))
         state[solution.language][solution.number] = solution.record()
-        STATE.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        git("add", "--", *paths)
-        git("commit", "-m", message, "--", *paths)
-        print(message.splitlines()[0])
+        commit_files(state, paths, message)
+
 
 
 def main():
@@ -417,8 +459,12 @@ def main():
     limit = os.getenv("LOOKBACK_LIMIT", "20").strip()
     if any(lang not in LANGUAGES for lang in languages):
         raise SyncError("Unknown TARGET_LANGUAGE entry. Choose from " + ", ".join(sorted(LANGUAGES)))
-    if not limit.isdecimal() or int(limit) < 1:
-        raise SyncError("LOOKBACK_LIMIT must be a positive integer.")
+    if limit.lower() == "all":
+        limit = None
+    elif limit.isdecimal() and int(limit) > 0:
+        limit = int(limit)
+    else:
+        raise SyncError("LOOKBACK_LIMIT must be 'all' or a positive integer.")
     with requests.Session() as session:
         api = LeetCode(
             session,
@@ -426,7 +472,7 @@ def main():
             os.getenv("LEETCODE_CSRF_TOKEN", "").strip(),
         )
         api.check_session()
-        sync(api, languages, int(limit), args.dry_run)
+        sync(api, languages, limit, args.dry_run)
 
 
 if __name__ == "__main__":
