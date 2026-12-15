@@ -31,7 +31,8 @@ class SyncTests(unittest.TestCase):
         os.chdir(self.destination)
         self.enterContext(patch.object(sync, "ROOT", self.source))
         self.sleep = self.enterContext(patch.object(sync.time, "sleep"))
-        self.session = Mock(headers={})
+        self.session = self.enterContext(sync.requests.Session())
+        self.session.request = Mock()
         self.api = sync.LeetCode(self.session, "fake", "fake")
         self.rows = []
         self.timestamps = {9: 100, 10: 100}
@@ -51,6 +52,8 @@ class SyncTests(unittest.TestCase):
                 {"submissions_dump": self.rows[start:end], "has_next": end < len(self.rows)}
             )
         variables = kwargs["json"]["variables"]
+        if kwargs["json"]["query"] == sync.SESSION:
+            return response({"data": {"userStatus": {"isSignedIn": True}}})
         if "titleSlug" in variables:
             slug = variables["titleSlug"]
             number, title = ("1", "Two Sum") if slug == "two-sum" else ("42", "Trapping Rain Water")
@@ -212,6 +215,25 @@ class SyncTests(unittest.TestCase):
         with self.assertRaisesRegex(sync.SyncError, "LEETCODE_SESSION and LEETCODE_CSRF_TOKEN"):
             list(self.api.recent(20))
         self.assertEqual([call.args[0] for call in self.sleep.call_args_list], [2, 4])
+
+    def test_retry_empty_response_and_rotated_csrf(self):
+        def replies(*args, **kwargs):
+            if self.session.request.call_count == 1:
+                self.session.cookies.set("csrftoken", "rotated", domain=".leetcode.com", secure=True)
+                return response({})
+            self.assertEqual(self.session.headers["x-csrftoken"], "rotated")
+            return response({"data": {"userStatus": {"isSignedIn": True}}})
+
+        self.session.request.side_effect = replies
+        self.api.check_session()
+        self.assertEqual(self.session.request.call_count, 2)
+        self.assertNotIn("Cookie", self.session.headers)
+
+    def test_signed_out_is_not_retried(self):
+        self.session.request.side_effect = [response({"data": {"userStatus": {"isSignedIn": False}}})]
+        with self.assertRaisesRegex(sync.SyncError, "did not confirm sign-in"):
+            self.api.check_session()
+        self.assertEqual(self.session.request.call_count, 1)
 
     def test_empty_account(self):
         for signed_in in [True, False]:
