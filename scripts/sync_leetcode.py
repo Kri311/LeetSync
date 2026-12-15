@@ -253,9 +253,10 @@ class Solution:
         return content, message
 
 
-def collect(api, lang, limit):
-    questions, latest = {}, {}
-    for row in api.recent(limit):
+def collect(api, lang, limit, rows=None, questions=None):
+    questions = {} if questions is None else questions
+    latest = {}
+    for row in api.recent(limit) if rows is None else rows:
         if row.get("statusDisplay", row.get("status_display")) != "Accepted" or row["lang"] != lang:
             continue
         slug = row.get("title_slug") or row["titleSlug"]
@@ -289,12 +290,25 @@ def git(*args):
 
 
 def sync(api, lang, limit, dry_run):
+    languages = [lang] if isinstance(lang, str) else lang
     if STATE.is_symlink() or SOLUTIONS.is_symlink():
         raise SyncError("Refusing to write through a symlink.")
     state = json.loads(STATE.read_text(encoding="utf-8")) if STATE.exists() else {}
-    records = state.setdefault(lang, {})
     changes = []
-    for solution in collect(api, lang, limit):
+    rows = list(api.recent(limit))
+    questions = {}
+    solutions = sorted(
+        (
+            solution
+            for language in languages
+            for solution in collect(api, language, limit, rows, questions)
+        ),
+        key=lambda solution: solution.order,
+    )
+    planned_paths = {}
+    for solution in solutions:
+        lang = solution.language
+        records = state.setdefault(lang, {})
         old = records.get(solution.number)
         path = solution.path
         if old is not None:
@@ -316,11 +330,14 @@ def sync(api, lang, limit, dry_run):
             raise SyncError(f"Another language already owns {path}. Use a separate branch.")
         if path.is_symlink() or (path != prior and path.exists()) or (prior and prior.is_symlink()):
             raise SyncError(f"Refusing to overwrite an unmanaged file or symlink for {path}.")
+        if path in planned_paths and planned_paths[path] != lang:
+            raise SyncError(f"Multiple languages would write {path}. Use separate branches.")
+        planned_paths[path] = lang
         content, message = solution.render(old)
         changes.append((solution, prior, content, message))
 
     if not changes:
-        print(f"No new or updated accepted submissions for {lang}.")
+        print(f"No new or updated accepted submissions for {', '.join(languages)}.")
         return
     if dry_run:
         for solution, _, _, message in changes:
@@ -341,7 +358,7 @@ def sync(api, lang, limit, dry_run):
         if prior and prior != solution.path and prior.exists():
             prior.unlink()
             paths.append(str(prior))
-        records[solution.number] = solution.record()
+        state[solution.language][solution.number] = solution.record()
         STATE.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         git("add", "--", *paths)
         git("commit", "-m", message, "--", *paths)
@@ -363,10 +380,14 @@ def main():
     ):
         raise SyncError("Choose the root of a separate solutions checkout with --destination.")
     os.chdir(destination)
-    lang = os.getenv("TARGET_LANGUAGE", "cpp").strip()
+    languages = list(
+        dict.fromkeys(
+            part.strip() for part in os.getenv("TARGET_LANGUAGE", "java,python3").split(",")
+        )
+    )
     limit = os.getenv("LOOKBACK_LIMIT", "20").strip()
-    if lang not in LANGUAGES:
-        raise SyncError("Unknown TARGET_LANGUAGE. Choose from " + ", ".join(sorted(LANGUAGES)))
+    if any(lang not in LANGUAGES for lang in languages):
+        raise SyncError("Unknown TARGET_LANGUAGE entry. Choose from " + ", ".join(sorted(LANGUAGES)))
     if not limit.isdecimal() or int(limit) < 1:
         raise SyncError("LOOKBACK_LIMIT must be a positive integer.")
     with requests.Session() as session:
@@ -375,7 +396,7 @@ def main():
             os.getenv("LEETCODE_SESSION", "").strip(),
             os.getenv("LEETCODE_CSRF_TOKEN", "").strip(),
         )
-        sync(api, lang, int(limit), args.dry_run)
+        sync(api, languages, int(limit), args.dry_run)
 
 
 if __name__ == "__main__":
