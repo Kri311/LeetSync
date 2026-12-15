@@ -18,7 +18,7 @@ STATE = Path("sync_state.json")
 SOLUTIONS = Path("solutions")
 BASE = "https://leetcode.com"
 AUTH_ERROR = (
-    "LeetCode authentication failed or returned an empty response. Refresh "
+    "Refresh "
     "LEETCODE_SESSION and LEETCODE_CSRF_TOKEN in GitHub Secrets."
 )
 LANGUAGES = {
@@ -70,11 +70,15 @@ class SyncError(Exception):
 class LeetCode:
     def __init__(self, session, cookie, csrf):
         if not cookie or not csrf or re.search(r"[\s;]", cookie + csrf):
-            raise SyncError(AUTH_ERROR)
+            raise SyncError(
+                "Missing or malformed LEETCODE_SESSION or LEETCODE_CSRF_TOKEN. "
+                "Set each GitHub secret to the cookie value only, without the name or semicolon."
+            )
         self.session = session
+        session.cookies.set("LEETCODE_SESSION", cookie, domain=".leetcode.com", secure=True)
+        session.cookies.set("csrftoken", csrf, domain=".leetcode.com", secure=True)
         session.headers.update(
             {
-                "Cookie": f"LEETCODE_SESSION={cookie}; csrftoken={csrf}",
                 "x-csrftoken": csrf,
                 "Referer": BASE + "/",
                 "Origin": BASE,
@@ -91,6 +95,16 @@ class LeetCode:
                 time.sleep(self.delay)
             self.delay = 1.5
             try:
+                # Match the CSRF header to the cookie currently sent by Requests.
+                prepared = self.session.prepare_request(requests.Request(method, BASE + path))
+                cookies = dict(
+                    item.strip().split("=", 1)
+                    for item in prepared.headers.get("Cookie", "").split(";")
+                    if "=" in item
+                )
+                if not cookies.get("csrftoken") or not cookies.get("LEETCODE_SESSION"):
+                    raise SyncError(f"LeetCode cleared a required cookie before {path}. {AUTH_ERROR}")
+                self.session.headers["x-csrftoken"] = cookies["csrftoken"]
                 response = self.session.request(
                     method, BASE + path, timeout=(10, 30), allow_redirects=False, **kwargs
                 )
@@ -99,7 +113,8 @@ class LeetCode:
             else:
                 status = response.status_code
                 if status in (401, 403) or 300 <= status < 400:
-                    raise SyncError(AUTH_ERROR)
+                    hint = " Access may also be restricted for this runner." if status == 403 else ""
+                    raise SyncError(f"LeetCode {path} returned HTTP {status}.{hint} {AUTH_ERROR}")
                 if status == 429 or status >= 500:
                     reason = f"HTTP {status}"
                     retry = response.headers.get("Retry-After", "")
@@ -113,12 +128,17 @@ class LeetCode:
                     try:
                         body = response.json()
                     except ValueError:
-                        raise SyncError(AUTH_ERROR) from None
-                    if not isinstance(body, dict) or not body or body.get("is_signed_in") is False:
-                        raise SyncError(AUTH_ERROR)
-                    return body
+                        body = None
+                        reason = f"HTTP {status} with non-JSON or empty content"
+                    else:
+                        reason = f"HTTP {status} with an empty or unexpected JSON response"
+                        if isinstance(body, dict) and body:
+                            if body.get("is_signed_in") is False:
+                                raise SyncError(f"LeetCode {path} reported signed out. {AUTH_ERROR}")
+                            return body
             if attempt == 3:
-                raise SyncError(f"LeetCode {path} failed after four attempts ({reason}).")
+                hint = f" {AUTH_ERROR}" if "content" in reason or "JSON" in reason else ""
+                raise SyncError(f"LeetCode {path} failed after four attempts ({reason}).{hint}")
             self.delay = max(self.delay, 2 ** (attempt + 1))
             print(f"LeetCode {reason}, retrying in {self.delay}s.", file=sys.stderr)
 
@@ -130,15 +150,24 @@ class LeetCode:
                 word in errors
                 for word in ("auth", "login", "log in", "permission", "signed in", "csrf")
             ):
-                raise SyncError(AUTH_ERROR)
+                raise SyncError(f"LeetCode denied GraphQL access to {field}. {AUTH_ERROR}")
             raise SyncError(
                 f"LeetCode GraphQL error for {field}. Check the query and session. "
                 "Refresh LEETCODE_SESSION and LEETCODE_CSRF_TOKEN in GitHub Secrets."
             )
         result = (body.get("data") or {}).get(field)
         if not isinstance(result, dict) or not result:
-            raise SyncError(AUTH_ERROR)
+            raise SyncError(
+                f"LeetCode GraphQL returned no {field} data. "
+                "Check your session and refresh LEETCODE_SESSION and LEETCODE_CSRF_TOKEN "
+                "in GitHub Secrets if needed."
+            )
         return result
+
+    def check_session(self):
+        status = self.graphql(SESSION, "userStatus")
+        if status.get("isSignedIn") is not True:
+            raise SyncError(f"LeetCode userStatus did not confirm sign-in. {AUTH_ERROR}")
 
     def recent(self, limit):
         offset, lastkey = 0, None
@@ -150,11 +179,11 @@ class LeetCode:
             page = self.request("GET", "/api/submissions/", params=params)
             rows = page.get("submissions_dump")
             if not isinstance(rows, list):
-                raise SyncError(AUTH_ERROR)
+                self.check_session()
+                raise SyncError("Signed in, but /api/submissions/ omitted submissions_dump.")
             if not rows:
                 # An authenticated account can legitimately have no submissions.
-                if self.graphql(SESSION, "userStatus").get("isSignedIn") is not True:
-                    raise SyncError(AUTH_ERROR)
+                self.check_session()
                 break
             yield from rows[:size]
             offset += len(rows)
@@ -269,7 +298,7 @@ def collect(api, lang, limit, rows=None, questions=None):
             raise SyncError("Invalid LeetCode problem or submission identifier.")
         details = api.graphql(DETAILS, "submissionDetails", submissionId=sid)
         if not isinstance(details.get("code"), str) or not details["code"].strip():
-            raise SyncError(AUTH_ERROR)
+            raise SyncError(f"LeetCode returned no code for submission {sid}. {AUTH_ERROR}")
         solution = Solution(
             number,
             q["title"],
@@ -396,6 +425,7 @@ def main():
             os.getenv("LEETCODE_SESSION", "").strip(),
             os.getenv("LEETCODE_CSRF_TOKEN", "").strip(),
         )
+        api.check_session()
         sync(api, languages, int(limit), args.dry_run)
 
 
