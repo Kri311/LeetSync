@@ -346,3 +346,46 @@ def sync(api, lang, limit, dry_run):
         git("add", "--", *paths)
         git("commit", "-m", message, "--", *paths)
         print(message.splitlines()[0])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--dry-run", action="store_true", help="Preview commits without writing files"
+    )
+    parser.add_argument("--destination", type=Path, help="Root of the separate solutions checkout")
+    args = parser.parse_args()
+    if args.destination is None and not args.dry_run:
+        parser.error("--destination is required for commits to the solutions repository")
+    destination = (args.destination or ROOT).resolve()
+    if args.destination is not None and (
+        destination == ROOT or not (destination / ".git").exists()
+    ):
+        raise SyncError("Choose the root of a separate solutions checkout with --destination.")
+    os.chdir(destination)
+    lang = os.getenv("TARGET_LANGUAGE", "cpp").strip()
+    limit = os.getenv("LOOKBACK_LIMIT", "20").strip()
+    if lang not in LANGUAGES:
+        raise SyncError("Unknown TARGET_LANGUAGE. Choose from " + ", ".join(sorted(LANGUAGES)))
+    if not limit.isdecimal() or int(limit) < 1:
+        raise SyncError("LOOKBACK_LIMIT must be a positive integer.")
+    with requests.Session() as session:
+        api = LeetCode(
+            session,
+            os.getenv("LEETCODE_SESSION", "").strip(),
+            os.getenv("LEETCODE_CSRF_TOKEN", "").strip(),
+        )
+        sync(api, lang, int(limit), args.dry_run)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except SyncError as exc:
+        sys.exit(f"Sync failed: {exc}")
+    except subprocess.CalledProcessError:
+        sys.exit("Git failed. Check repository status, author configuration and permissions.")
+    except (KeyError, ValueError, TypeError, AttributeError, OverflowError, OSError) as exc:
+        sys.exit(
+            f"Sync failed ({type(exc).__name__}). Check API fields, sync_state.json and file access."
+        )
