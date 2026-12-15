@@ -1,0 +1,110 @@
+name: LeetCode sync
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/leetcode-sync.yml'
+  schedule:
+    - cron: '0 */3 * * *'
+  workflow_dispatch:
+    inputs:
+      target_language:
+        description: LeetCode language slug
+        type: string
+        required: false
+        default: cpp
+      lookback_limit:
+        description: Number of recent submissions to scan
+        type: string
+        required: false
+        default: '20'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: leetcode-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.ref_type == 'branch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check required secrets
+        env:
+          HAS_TOKEN: ${{ secrets.DESTINATION_TOKEN != '' }}
+          HAS_SESSION: ${{ secrets.LEETCODE_SESSION != '' }}
+          HAS_CSRF: ${{ secrets.LEETCODE_CSRF_TOKEN != '' }}
+        run: |
+          missing=()
+          if [[ "$HAS_TOKEN" != true ]]; then missing+=(DESTINATION_TOKEN); fi
+          if [[ "$HAS_SESSION" != true ]]; then missing+=(LEETCODE_SESSION); fi
+          if [[ "$HAS_CSRF" != true ]]; then missing+=(LEETCODE_CSRF_TOKEN); fi
+          if (( ${#missing[@]} )); then
+            echo "::error::Add these Actions secrets to Kri311/LeetSync and rerun this workflow: ${missing[*]}"
+            exit 1
+          fi
+
+      - name: Check out automation
+        uses: actions/checkout@v4
+        with:
+          path: automation
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: automation/requirements.txt
+
+      - name: Install dependencies
+        run: python -m pip install -r automation/requirements.txt
+
+      - name: Clone Kri311/Leetcode-Submission, including an empty repository
+        env:
+          DESTINATION_TOKEN: ${{ secrets.DESTINATION_TOKEN }}
+          DESTINATION_BRANCH: ${{ vars.DESTINATION_BRANCH }}
+        run: |
+          export GIT_ASKPASS="$RUNNER_TEMP/leetcode-askpass"
+          printf '%s\n' '#!/bin/sh' 'echo "$DESTINATION_TOKEN"' > "$GIT_ASKPASS"
+          chmod 700 "$GIT_ASKPASS"
+          echo "GIT_ASKPASS=$GIT_ASKPASS" >> "$GITHUB_ENV"
+          git clone https://x-access-token@github.com/Kri311/Leetcode-Submission.git destination
+          cd destination
+          if git rev-parse --verify --quiet HEAD >/dev/null; then
+            if [[ -n "$DESTINATION_BRANCH" ]]; then
+              git switch -- "$DESTINATION_BRANCH"
+            fi
+            echo "START_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          else
+            if [[ -n "$(git branch -r)" ]]; then
+              echo "::error::Set a valid default branch in Kri311/Leetcode-Submission."
+              exit 1
+            fi
+            git switch --orphan "${DESTINATION_BRANCH:-main}"
+            echo "START_SHA=empty" >> "$GITHUB_ENV"
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
+      - name: Sync accepted submissions
+        env:
+          LEETCODE_SESSION: ${{ secrets.LEETCODE_SESSION }}
+          LEETCODE_CSRF_TOKEN: ${{ secrets.LEETCODE_CSRF_TOKEN }}
+          TARGET_LANGUAGE: ${{ inputs.target_language || vars.TARGET_LANGUAGE || 'cpp' }}
+          LOOKBACK_LIMIT: ${{ inputs.lookback_limit || vars.LOOKBACK_LIMIT || '20' }}
+        run: python automation/scripts/sync_leetcode.py --destination destination
+
+      - name: Push new solution commits
+        working-directory: destination
+        env:
+          DESTINATION_TOKEN: ${{ secrets.DESTINATION_TOKEN }}
+        run: |
+          if [[ "$(git rev-parse --verify --quiet HEAD || echo empty)" != "$START_SHA" ]]; then
+            git push origin "HEAD:$(git symbolic-ref HEAD)"
+          else
+            echo "No new commits to push."
+          fi
