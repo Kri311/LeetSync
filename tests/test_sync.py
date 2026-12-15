@@ -210,6 +210,35 @@ class SyncTests(unittest.TestCase):
         sync.sync(self.api, ["cpp", "java", "python3"], 20, False)
         self.assertEqual(sync.git("rev-parse", "HEAD"), head)
 
+    def test_default_full_history_includes_scala(self):
+        self.rows = [
+            row(500, lang="cpp"),
+            row(490, lang="scala", status="Wrong Answer"),
+            row(480, lang="java"),
+            row(470, lang="python3"),
+        ] + [row(i, lang="python3", status="Wrong Answer") for i in range(460, 419, -1)]
+        self.rows += [row(410, lang="scala"), row(400, lang="scala")]
+        with (
+            patch("sys.argv", ["sync_leetcode.py", "--destination", str(self.destination)]),
+            patch.dict(os.environ),
+            patch.object(sync, "LeetCode", return_value=self.api),
+        ):
+            os.environ.pop("TARGET_LANGUAGE", None)
+            os.environ.pop("LOOKBACK_LIMIT", None)
+            sync.main()
+        state = json.loads(sync.STATE.read_text())
+        self.assertEqual(
+            {lang: group["1"]["submission_id"] for lang, group in state.items()},
+            {"java": "480", "python3": "470", "scala": "410"},
+        )
+        self.assertEqual(state["scala"]["1"]["file_path"], "scala/#1 - TwoSum.scala")
+        self.assertIn("// code 410", Path("scala/#1 - TwoSum.scala").read_text())
+        self.assertFalse(Path("cpp").exists())
+        self.assertEqual(
+            sync.git("log", "-3", "--format=%s").splitlines(),
+            [f"feat(leetcode): add #1 - TwoSum ({lang})" for lang in ("java", "python3", "scala")],
+        )
+
     def test_retry_and_expiry(self):
         self.session.request.side_effect = [response({}, 429), response({}, 502), response({}, 403)]
         with self.assertRaisesRegex(sync.SyncError, "LEETCODE_SESSION and LEETCODE_CSRF_TOKEN"):
