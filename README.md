@@ -1,6 +1,6 @@
 # LeetSync
 
-Archive the newest accepted LeetCode submission per problem in one language. The default workflow scans the latest 20 attempts every three hours starting at 00:00 UTC (05:30 IST). Each changed problem gets its own commit. Two repositories keep the automation separate from your answers.
+Archive the newest accepted LeetCode submission per problem and language. The default workflow syncs Java and Python 3, scanning the latest 20 attempts every three hours starting at 00:00 UTC (05:30 IST). Each changed problem and language gets its own commit. Two repositories keep the automation separate from your answers.
 
 - **Automation repository** contains this project and runs GitHub Actions. Its built-in token has read-only access.
 - **Solutions repository** receives `solutions/`, `sync_state.json` and all solution commits. The workflow pushes once per changed run to its default branch unless configured otherwise.
@@ -43,10 +43,10 @@ For scheduled runs, use **Settings → Secrets and variables → Actions → Var
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `TARGET_LANGUAGE` | `cpp` | Exact LeetCode slug, such as `python3`, `java`, `javascript`, `golang` or `rust`. See `LANGUAGES` in [the script](scripts/sync_leetcode.py) for all mappings. |
+| `TARGET_LANGUAGES` | `java,python3` | Comma-separated LeetCode slugs. See `LANGUAGES` in [the script](scripts/sync_leetcode.py) for all mappings. |
 | `LOOKBACK_LIMIT` | `20` | Positive number of recent attempts across **all** languages and statuses. Requests use pages of up to 20. |
 
-For a manual sync, open **Actions → LeetCode sync → Run workflow**, choose the automation branch, enter `target_language` and `lookback_limit`, then click **Run workflow**. The form defaults to `cpp` and `20`. Nonempty inputs override repository variables for that run. Scheduled runs use the default automation branch. All triggers use the same configured destination.
+For a manual sync, open **Actions → LeetCode sync → Run workflow**, choose the automation branch, enter `target_language` and `lookback_limit`, then click **Run workflow**. The form defaults to `java,python3` and `20`. Nonempty inputs override repository variables for that run. Scheduled runs use the default automation branch. All triggers use the same configured destination. The previous singular `TARGET_LANGUAGE` repository variable is no longer used by the workflow.
 
 Increase the limit for an initial import, after missed runs, or if you submitted more than 20 attempts between polls. The script never scans beyond the requested window. Large imports can take time because requests are spaced at least 1.5 seconds apart.
 
@@ -61,7 +61,7 @@ python -m pip install -r requirements.txt
 read -rsp 'LEETCODE_SESSION cookie: ' LEETCODE_SESSION && echo
 read -rsp 'csrftoken cookie: ' LEETCODE_CSRF_TOKEN && echo
 export LEETCODE_SESSION LEETCODE_CSRF_TOKEN
-export TARGET_LANGUAGE=cpp LOOKBACK_LIMIT=20
+export TARGET_LANGUAGE=java,python3 LOOKBACK_LIMIT=20
 python scripts/sync_leetcode.py --destination ../destination --dry-run
 unset LEETCODE_SESSION LEETCODE_CSRF_TOKEN
 ```
