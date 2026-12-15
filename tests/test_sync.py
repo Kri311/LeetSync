@@ -1,0 +1,212 @@
+"""Offline integration tests with real Git commits and simulated LeetCode responses."""
+
+import json
+import os
+import tempfile
+import unittest
+from datetime import UTC, datetime
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from scripts import sync_leetcode as sync
+
+
+def response(data, status=200):
+    return Mock(status_code=status, headers={}, json=Mock(return_value=data))
+
+
+def row(sid, slug="two-sum", lang="cpp", status="Accepted"):
+    return {"id": str(sid), "title_slug": slug, "lang": lang, "status_display": status}
+
+
+class SyncTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.addCleanup(os.chdir, Path.cwd())
+        self.source = Path(directory.name) / "automation"
+        self.destination = Path(directory.name) / "destination"
+        self.source.mkdir()
+        self.destination.mkdir()
+        os.chdir(self.destination)
+        self.enterContext(patch.object(sync, "ROOT", self.source))
+        self.sleep = self.enterContext(patch.object(sync.time, "sleep"))
+        self.session = Mock(headers={})
+        self.api = sync.LeetCode(self.session, "fake", "fake")
+        self.rows = []
+        self.timestamps = {9: 100, 10: 100}
+        self.session.request.side_effect = self.respond
+        sync.git("init", "-q", "-b", "main")
+        sync.git("config", "user.name", "Test")
+        sync.git("config", "user.email", "test@example.org")
+        sync.git("config", "commit.gpgsign", "false")
+        sync.git("commit", "--allow-empty", "-m", "initial")
+
+    def respond(self, method, url, **kwargs):
+        if method == "GET":
+            params = kwargs["params"]
+            start = params["offset"]
+            end = start + params["limit"]
+            return response(
+                {"submissions_dump": self.rows[start:end], "has_next": end < len(self.rows)}
+            )
+        variables = kwargs["json"]["variables"]
+        if "titleSlug" in variables:
+            slug = variables["titleSlug"]
+            number, title = ("1", "Two Sum") if slug == "two-sum" else ("42", "Trapping Rain Water")
+            return response(
+                {
+                    "data": {
+                        "question": {
+                            "questionFrontendId": number,
+                            "title": title,
+                            "titleSlug": slug,
+                            "difficulty": "Easy",
+                        }
+                    }
+                }
+            )
+        sid = variables["submissionId"]
+        return response(
+            {
+                "data": {
+                    "submissionDetails": {
+                        "timestamp": self.timestamps.get(sid, sid),
+                        "code": f"// code {sid}\n",
+                        "runtimeDisplay": "3 ms",
+                        "runtimePercentile": 94.12,
+                        "memoryDisplay": "14.1 MB",
+                        "memoryPercentile": 78.45,
+                    }
+                }
+            }
+        )
+
+    def test_separate_destination(self):
+        sync.git("init", "-q", "-b", "main", str(self.source))
+        sync.git("init", "-q", "--bare", "../remote.git")
+        sync.git("remote", "add", "origin", "../remote.git")
+        self.rows = [row(123)]
+        os.chdir(self.source)
+        with (
+            patch("sys.argv", ["sync_leetcode.py", "--destination", "../destination"]),
+            patch.dict(os.environ, {"TARGET_LANGUAGE": "cpp", "LOOKBACK_LIMIT": "20"}),
+            patch.object(sync, "LeetCode", return_value=self.api),
+        ):
+            sync.main()
+        self.assertEqual(Path.cwd(), self.destination)
+        sync.git("push", "-q", "origin", "HEAD:refs/heads/main")
+        self.assertEqual(
+            sync.git("ls-tree", "-r", "--name-only", "origin/main").splitlines(),
+            ["solutions/#1 - TwoSum.cpp", "sync_state.json"],
+        )
+        self.assertEqual(sync.git("-C", str(self.source), "status", "--porcelain"), "")
+        self.assertEqual(sync.git("-C", str(self.source), "branch", "--list"), "")
+        with (
+            patch("sys.argv", ["sync_leetcode.py", "--destination", str(self.source)]),
+            self.assertRaisesRegex(sync.SyncError, "separate solutions checkout"),
+        ):
+            sync.main()
+
+    def test_history(self):
+        self.rows = (
+            [
+                row(9),
+                row(55, "trapping-rain-water"),
+                row(500, lang="java"),
+                row(600, status="Wrong Answer"),
+            ]
+            + [row(12, lang="python3")] * 16
+            + [row(10), row(700)]
+        )
+        sync.sync(self.api, "cpp", 21, True)
+        self.assertFalse(sync.STATE.exists())
+        self.assertFalse(sync.SOLUTIONS.exists())
+        sync.sync(self.api, "cpp", 21, False)
+        self.assertEqual(
+            sync.git("log", "-2", "--format=%s").splitlines(),
+            [
+                "feat(leetcode): add #1 - TwoSum (cpp)",
+                "feat(leetcode): add #42 - TrappingRainWater (cpp)",
+            ],
+        )
+        self.assertEqual(list(json.loads(sync.git("show", "HEAD~:sync_state.json"))["cpp"]), ["42"])
+        path = Path("solutions/#1 - TwoSum.cpp")
+        self.assertTrue(path.read_text().endswith("// code 10\n"))
+        head = sync.git("rev-parse", "HEAD")
+        sync.sync(self.api, "cpp", 21, False)
+        self.assertEqual(sync.git("rev-parse", "HEAD"), head)
+        self.rows = [row(101)]
+        sync.sync(self.api, "cpp", 20, False)
+        self.assertEqual(
+            sync.git("log", "-1", "--format=%B").strip(),
+            """refactor(leetcode): update #1 - TwoSum (cpp)
+
+- Problem: #1 - Two Sum (Easy)
+- Language: cpp
+- Runtime: 3 ms (beats 94.12%) | Memory: 14.1 MB (beats 78.45%)
+- Submission ID: 10 -> 101
+- Submitted At: 1970-01-01 00:01:41 UTC
+- URL: [https://leetcode.com/problems/two-sum/](https://leetcode.com/problems/two-sum/)""",
+        )
+        self.assertEqual(
+            set(sync.git("diff", "--name-only", "HEAD~", "HEAD").splitlines()),
+            {str(path), "sync_state.json"},
+        )
+        self.assertIn("// code 101", path.read_text())
+        self.assertEqual(sync.git("status", "--porcelain"), "")
+
+    def test_latest_date_across_pages_and_runs(self):
+        # Deliberately use an older submission with a larger ID and out-of-order pages.
+        self.timestamps = {
+            900: int(datetime(2025, 12, 31, 23, 59, tzinfo=UTC).timestamp()),
+            100: int(datetime(2026, 1, 1, 0, 1, tzinfo=UTC).timestamp()),
+            200: int(datetime(2026, 12, 15, 8, 30, tzinfo=UTC).timestamp()),
+        }
+        self.rows = [row(900)] + [row(i, lang="java") for i in range(19)] + [row(100)]
+        sync.sync(self.api, "cpp", 21, False)
+        path = Path("solutions/#1 - TwoSum.cpp")
+        self.assertIn("2026-01-01 00:01:00 UTC", path.read_text())
+        self.assertTrue(path.read_text().endswith("// code 100\n"))
+        self.assertEqual(sync.git("rev-list", "--count", "HEAD").strip(), "2")
+
+        self.rows = [row(200), row(100), row(900)]
+        sync.sync(self.api, "cpp", 20, False)
+        self.assertEqual(list(sync.SOLUTIONS.iterdir()), [path])
+        self.assertTrue(path.read_text().endswith("// code 200\n"))
+        self.assertIn("100 -> 200", sync.git("log", "-1", "--format=%B"))
+        record = json.loads(sync.STATE.read_text())["cpp"]["1"]
+        self.assertEqual(record["timestamp"], self.timestamps[200])
+        self.assertEqual(record["submission_id"], "200")
+
+        # A later poll returning only stale attempts must never roll state back.
+        head = sync.git("rev-parse", "HEAD")
+        self.rows = [row(900), row(100)]
+        sync.sync(self.api, "cpp", 20, False)
+        self.assertEqual(sync.git("rev-parse", "HEAD"), head)
+        self.assertEqual(sync.git("status", "--porcelain"), "")
+
+    def test_retry_and_expiry(self):
+        self.session.request.side_effect = [response({}, 429), response({}, 502), response({}, 403)]
+        with self.assertRaisesRegex(sync.SyncError, "LEETCODE_SESSION and LEETCODE_CSRF_TOKEN"):
+            list(self.api.recent(20))
+        self.assertEqual([call.args[0] for call in self.sleep.call_args_list], [2, 4])
+
+    def test_empty_account(self):
+        for signed_in in [True, False]:
+            self.session.request.side_effect = [
+                response({"submissions_dump": []}),
+                response({"data": {"userStatus": {"isSignedIn": signed_in}}}),
+            ]
+            if signed_in:
+                self.assertEqual(list(self.api.recent(20)), [])
+            else:
+                with self.assertRaisesRegex(sync.SyncError, "Refresh"):
+                    list(self.api.recent(20))
+
+    def test_conflicting_extension(self):
+        self.rows = [row(1, lang="python3")]
+        sync.sync(self.api, "python3", 20, False)
+        self.rows = [row(2, lang="python")]
+        with self.assertRaisesRegex(sync.SyncError, "already owns"):
+            sync.sync(self.api, "python", 20, False)

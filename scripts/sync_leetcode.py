@@ -1,0 +1,391 @@
+"""Sync the latest accepted LeetCode solutions. The workflow handles pushing."""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+
+import requests
+
+ROOT = Path(__file__).resolve().parents[1]
+STATE = Path("sync_state.json")
+SOLUTIONS = Path("solutions")
+BASE = "https://leetcode.com"
+AUTH_ERROR = (
+    "LeetCode authentication failed or returned an empty response. Refresh "
+    "LEETCODE_SESSION and LEETCODE_CSRF_TOKEN in GitHub Secrets."
+)
+LANGUAGES = {
+    "cpp": (".cpp", "//"),
+    "java": (".java", "//"),
+    "c": (".c", "//"),
+    "python": (".py", "#"),
+    "python3": (".py", "#"),
+    "pandas": (".py", "#"),
+    "csharp": (".cs", "//"),
+    "javascript": (".js", "//"),
+    "typescript": (".ts", "//"),
+    "golang": (".go", "//"),
+    "rust": (".rs", "//"),
+    "kotlin": (".kt", "//"),
+    "swift": (".swift", "//"),
+    "scala": (".scala", "//"),
+    "ruby": (".rb", "#"),
+    "php": (".php", "//"),
+    "dart": (".dart", "//"),
+    "elixir": (".ex", "#"),
+    "erlang": (".erl", "%"),
+    "racket": (".rkt", ";;"),
+    "bash": (".sh", "#"),
+    "shell": (".sh", "#"),
+    "mysql": (".sql", "--"),
+    "mssql": (".sql", "--"),
+    "oraclesql": (".sql", "--"),
+    "postgresql": (".sql", "--"),
+    "pythondata": (".py", "#"),
+}
+DETAILS = """
+query submissionDetails($submissionId: Int!) {
+  submissionDetails(submissionId: $submissionId) {
+    code runtimeDisplay runtimePercentile memoryDisplay memoryPercentile timestamp
+  }
+}"""
+QUESTION = """
+query questionData($titleSlug: String!) {
+  question(titleSlug: $titleSlug) { questionFrontendId title titleSlug difficulty }
+}"""
+SESSION = "query globalData { userStatus { isSignedIn } }"
+
+
+class SyncError(Exception):
+    pass
+
+
+class LeetCode:
+    def __init__(self, session, cookie, csrf):
+        if not cookie or not csrf or re.search(r"[\s;]", cookie + csrf):
+            raise SyncError(AUTH_ERROR)
+        self.session = session
+        session.headers.update(
+            {
+                "Cookie": f"LEETCODE_SESSION={cookie}; csrftoken={csrf}",
+                "x-csrftoken": csrf,
+                "Referer": BASE + "/",
+                "Origin": BASE,
+                "Accept": "application/json, text/plain, */*",
+                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            }
+        )
+        self.delay = 0
+
+    def request(self, method, path, **kwargs):
+        for attempt in range(4):
+            if self.delay:
+                time.sleep(self.delay)
+            self.delay = 1.5
+            try:
+                response = self.session.request(
+                    method, BASE + path, timeout=(10, 30), allow_redirects=False, **kwargs
+                )
+            except requests.RequestException:
+                reason = "network error"
+            else:
+                status = response.status_code
+                if status in (401, 403) or 300 <= status < 400:
+                    raise SyncError(AUTH_ERROR)
+                if status == 429 or status >= 500:
+                    reason = f"HTTP {status}"
+                    retry = response.headers.get("Retry-After", "")
+                    if retry.isdigit():
+                        self.delay = max(self.delay, int(retry))
+                elif status >= 400:
+                    raise SyncError(
+                        f"LeetCode {path} returned HTTP {status}. Check the API schema."
+                    )
+                else:
+                    try:
+                        body = response.json()
+                    except ValueError:
+                        raise SyncError(AUTH_ERROR) from None
+                    if not isinstance(body, dict) or not body or body.get("is_signed_in") is False:
+                        raise SyncError(AUTH_ERROR)
+                    return body
+            if attempt == 3:
+                raise SyncError(f"LeetCode {path} failed after four attempts ({reason}).")
+            self.delay = max(self.delay, 2 ** (attempt + 1))
+            print(f"LeetCode {reason}, retrying in {self.delay}s.", file=sys.stderr)
+
+    def graphql(self, query, field, **variables):
+        body = self.request("POST", "/graphql", json={"query": query, "variables": variables})
+        if body.get("errors"):
+            errors = str(body["errors"]).lower()
+            if any(
+                word in errors
+                for word in ("auth", "login", "log in", "permission", "signed in", "csrf")
+            ):
+                raise SyncError(AUTH_ERROR)
+            raise SyncError(
+                f"LeetCode GraphQL error for {field}. Check the query and session. "
+                "Refresh LEETCODE_SESSION and LEETCODE_CSRF_TOKEN in GitHub Secrets."
+            )
+        result = (body.get("data") or {}).get(field)
+        if not isinstance(result, dict) or not result:
+            raise SyncError(AUTH_ERROR)
+        return result
+
+    def recent(self, limit):
+        offset, lastkey = 0, None
+        while offset < limit:
+            size = min(20, limit - offset)
+            params = {"offset": offset, "limit": size}
+            if lastkey:
+                params["lastkey"] = lastkey
+            page = self.request("GET", "/api/submissions/", params=params)
+            rows = page.get("submissions_dump")
+            if not isinstance(rows, list):
+                raise SyncError(AUTH_ERROR)
+            if not rows:
+                # An authenticated account can legitimately have no submissions.
+                if self.graphql(SESSION, "userStatus").get("isSignedIn") is not True:
+                    raise SyncError(AUTH_ERROR)
+                break
+            yield from rows[:size]
+            offset += len(rows)
+            lastkey = page.get("last_key") or page.get("lastKey")
+            if not page.get("has_next", page.get("hasNext", len(rows) == size)):
+                break
+
+
+def pascal(title):
+    words = re.findall(r"[A-Za-z0-9]+", title.replace("'", "").replace("’", ""))
+    name = "".join(word[0].upper() + word[1:] for word in words)
+    if not name:
+        raise SyncError("Problem title has no usable filename characters.")
+    return name
+
+
+def filename(number, title, lang):
+    return SOLUTIONS / f"#{number} - {pascal(title)}{LANGUAGES[lang][0]}"
+
+
+def metric(details, key):
+    display = details.get(key + "Display") or "N/A"
+    percentile = details.get(key + "Percentile")
+    beats = "N/A" if percentile is None else f"{float(percentile):.2f}%"
+    return f"{display} (beats {beats})"
+
+
+@dataclass
+class Solution:
+    number: str
+    title: str
+    slug: str
+    difficulty: str
+    language: str
+    submission_id: int
+    timestamp: int
+    details: dict
+
+    @property
+    def order(self):
+        return self.timestamp, self.submission_id
+
+    @property
+    def path(self):
+        return filename(self.number, self.title, self.language)
+
+    def record(self):
+        return {
+            "title": self.title,
+            "slug": self.slug,
+            "file_path": str(self.path),
+            "submission_id": str(self.submission_id),
+            "timestamp": self.timestamp,
+        }
+
+    def render(self, previous):
+        date = datetime.fromtimestamp(self.timestamp, UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+        url = f"{BASE}/problems/{self.slug}/"
+        runtime, memory = metric(self.details, "runtime"), metric(self.details, "memory")
+        problem = f"#{self.number} - {self.title}"
+        lines = [
+            f"Problem: {problem}",
+            f"Difficulty: {self.difficulty}",
+            f"Language: {self.language}",
+            f"Runtime: {runtime}",
+            f"Memory: {memory}",
+            f"Submission ID: {self.submission_id}",
+            f"Submitted At: {date}",
+            f"URL: {url}",
+        ]
+        if any(len(line.splitlines()) != 1 or "\n" in line or "\r" in line for line in lines):
+            raise SyncError("Unexpected multiline submission metadata.")
+        prefix = LANGUAGES[self.language][1]
+        header = "\n".join(f"{prefix} {line}" for line in lines)
+        code = self.details["code"]
+        # Keep language directives before comments where the interpreter requires it.
+        first = ""
+        if code.startswith(("#!", "#lang ", "<?php\n", "<?php\r\n")):
+            first, _, code = code.partition("\n")
+            first += "\n"
+        if self.language == "php" and not first:
+            header = "<?php\n" + header + "\n?>"
+        content = first + header + "\n\n" + code
+
+        action = "refactor(leetcode): update" if previous else "feat(leetcode): add"
+        ids = f"{previous['submission_id']} -> " if previous else ""
+        message = (
+            f"{action} {self.path.stem} ({self.language})\n\n"
+            f"- Problem: {problem} ({self.difficulty})\n"
+            f"- Language: {self.language}\n"
+            f"- Runtime: {runtime} | Memory: {memory}\n"
+            f"- Submission ID: {ids}{self.submission_id}\n"
+            f"- Submitted At: {date}\n"
+            f"- URL: [{url}]({url})\n"
+        )
+        return content, message
+
+
+def collect(api, lang, limit):
+    questions, latest = {}, {}
+    for row in api.recent(limit):
+        if row.get("statusDisplay", row.get("status_display")) != "Accepted" or row["lang"] != lang:
+            continue
+        slug = row.get("title_slug") or row["titleSlug"]
+        sid = int(row["id"])
+        if slug not in questions:
+            questions[slug] = api.graphql(QUESTION, "question", titleSlug=slug)
+        q = questions[slug]
+        number = str(int(q["questionFrontendId"]))
+        if not re.fullmatch(r"[a-z0-9-]+", q["titleSlug"]) or int(number) <= 0 or sid <= 0:
+            raise SyncError("Invalid LeetCode problem or submission identifier.")
+        details = api.graphql(DETAILS, "submissionDetails", submissionId=sid)
+        if not isinstance(details.get("code"), str) or not details["code"].strip():
+            raise SyncError(AUTH_ERROR)
+        solution = Solution(
+            number,
+            q["title"],
+            q["titleSlug"],
+            q["difficulty"],
+            lang,
+            sid,
+            int(details["timestamp"]),
+            details,
+        )
+        if number not in latest or solution.order > latest[number].order:
+            latest[number] = solution
+    return sorted(latest.values(), key=lambda solution: solution.order)
+
+
+def git(*args):
+    return subprocess.run(["git", *args], check=True, text=True, stdout=subprocess.PIPE).stdout
+
+
+def sync(api, lang, limit, dry_run):
+    if STATE.is_symlink() or SOLUTIONS.is_symlink():
+        raise SyncError("Refusing to write through a symlink.")
+    state = json.loads(STATE.read_text(encoding="utf-8")) if STATE.exists() else {}
+    records = state.setdefault(lang, {})
+    changes = []
+    for solution in collect(api, lang, limit):
+        old = records.get(solution.number)
+        path = solution.path
+        if old is not None:
+            old_id = int(old["submission_id"])
+            if solution.submission_id == old_id or solution.order <= (
+                int(old["timestamp"]),
+                old_id,
+            ):
+                continue
+            if old["file_path"] != str(filename(solution.number, old["title"], lang)):
+                raise SyncError(f"Unexpected stored path for #{solution.number}. Check {STATE}.")
+        prior = Path(old["file_path"]) if old else None
+        if any(
+            entry["file_path"] == str(path)
+            for key, group in state.items()
+            if key != lang
+            for entry in group.values()
+        ):
+            raise SyncError(f"Another language already owns {path}. Use a separate branch.")
+        if path.is_symlink() or (path != prior and path.exists()) or (prior and prior.is_symlink()):
+            raise SyncError(f"Refusing to overwrite an unmanaged file or symlink for {path}.")
+        content, message = solution.render(old)
+        changes.append((solution, prior, content, message))
+
+    if not changes:
+        print(f"No new or updated accepted submissions for {lang}.")
+        return
+    if dry_run:
+        for solution, _, _, message in changes:
+            print(f"[dry-run] {solution.path}\n{message}")
+        return
+    if Path.cwd() == ROOT or Path(git("rev-parse", "--show-toplevel").strip()) != Path.cwd():
+        raise SyncError("Choose the root of a separate solutions checkout with --destination.")
+    if git("diff", "--cached", "--name-only") or git(
+        "status", "--porcelain", "--", str(STATE), str(SOLUTIONS)
+    ):
+        raise SyncError(
+            "Commit or stash staged changes and local edits to solutions or state first."
+        )
+    SOLUTIONS.mkdir(exist_ok=True)
+    for solution, prior, content, message in changes:
+        paths = [str(STATE), str(solution.path)]
+        solution.path.write_text(content, encoding="utf-8", newline="")
+        if prior and prior != solution.path and prior.exists():
+            prior.unlink()
+            paths.append(str(prior))
+        records[solution.number] = solution.record()
+        STATE.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        git("add", "--", *paths)
+        git("commit", "-m", message, "--", *paths)
+        print(message.splitlines()[0])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--dry-run", action="store_true", help="Preview commits without writing files"
+    )
+    parser.add_argument("--destination", type=Path, help="Root of the separate solutions checkout")
+    args = parser.parse_args()
+    if args.destination is None and not args.dry_run:
+        parser.error("--destination is required for commits to the solutions repository")
+    destination = (args.destination or ROOT).resolve()
+    if args.destination is not None and (
+        destination == ROOT or not (destination / ".git").exists()
+    ):
+        raise SyncError("Choose the root of a separate solutions checkout with --destination.")
+    os.chdir(destination)
+    lang = os.getenv("TARGET_LANGUAGE", "cpp").strip()
+    limit = os.getenv("LOOKBACK_LIMIT", "20").strip()
+    if lang not in LANGUAGES:
+        raise SyncError("Unknown TARGET_LANGUAGE. Choose from " + ", ".join(sorted(LANGUAGES)))
+    if not limit.isdecimal() or int(limit) < 1:
+        raise SyncError("LOOKBACK_LIMIT must be a positive integer.")
+    with requests.Session() as session:
+        api = LeetCode(
+            session,
+            os.getenv("LEETCODE_SESSION", "").strip(),
+            os.getenv("LEETCODE_CSRF_TOKEN", "").strip(),
+        )
+        sync(api, lang, int(limit), args.dry_run)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except SyncError as exc:
+        sys.exit(f"Sync failed: {exc}")
+    except subprocess.CalledProcessError:
+        sys.exit("Git failed. Check repository status, author configuration and permissions.")
+    except (KeyError, ValueError, TypeError, AttributeError, OverflowError, OSError) as exc:
+        sys.exit(
+            f"Sync failed ({type(exc).__name__}). Check API fields, sync_state.json and file access."
+        )
