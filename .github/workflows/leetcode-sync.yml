@@ -10,10 +10,10 @@ on:
   workflow_dispatch:
     inputs:
       target_language:
-        description: LeetCode language slug
+        description: Comma-separated LeetCode language slugs
         type: string
         required: false
-        default: cpp
+        default: 'java,python3'
       lookback_limit:
         description: Number of recent submissions to scan
         type: string
@@ -94,7 +94,7 @@ jobs:
         env:
           LEETCODE_SESSION: ${{ secrets.LEETCODE_SESSION }}
           LEETCODE_CSRF_TOKEN: ${{ secrets.LEETCODE_CSRF_TOKEN }}
-          TARGET_LANGUAGE: ${{ inputs.target_language || vars.TARGET_LANGUAGE || 'cpp' }}
+          TARGET_LANGUAGE: ${{ inputs.target_language || vars.TARGET_LANGUAGES || 'java,python3' }}
           LOOKBACK_LIMIT: ${{ inputs.lookback_limit || vars.LOOKBACK_LIMIT || '20' }}
         run: python automation/scripts/sync_leetcode.py --destination destination
 
