@@ -3,7 +3,7 @@
 Archive the newest accepted LeetCode submission per problem and language. The default workflow syncs Java and Python 3, scanning the latest 20 attempts every three hours starting at 00:00 UTC (05:30 IST). Each changed problem and language gets its own commit. Two repositories keep the automation separate from your answers.
 
 - **Automation repository** contains this project and runs GitHub Actions. Its built-in token has read-only access.
-- **Solutions repository** receives `solutions/`, `sync_state.json` and all solution commits. The workflow pushes once per changed run to its default branch unless configured otherwise.
+- **Solutions repository** receives `java/`, `python3/`, `sync_state.json` and all solution commits. The workflow pushes once per changed run to its default branch unless configured otherwise.
 
 ## Start the workflow
 
@@ -20,7 +20,7 @@ To update the automation, clone `git@github.com:Kri311/LeetSync.git`, commit you
 3. [Create a fine-grained GitHub token](https://github.com/settings/personal-access-tokens/new). Choose the destination owner, **Only select repositories**, and select just the solutions repository. Under **Repository permissions**, grant **Contents → Read and write**. Set an expiration and renew it before it expires. The token owner must be able to push to the target branch. Organization approval may be required.
 4. In the **automation repository**, go to **Settings → Secrets and variables → Actions → Secrets → New repository secret**. Save the token as `DESTINATION_TOKEN`. Keep it out of code and chat. The automation repository's built-in token cannot push to another repository.
 
-If migrating previous sync results, copy both `solutions/` and `sync_state.json` together into the destination before the first run. The script refuses to overwrite matching files without their state records.
+On the first run, LeetSync moves files tracked in `sync_state.json` from `solutions/` into their language folders in one migration commit. It preserves submission IDs and file contents and leaves unmanaged files alone. Keep the existing state file.
 
 ## Connect LeetCode to GitHub
 
@@ -44,11 +44,11 @@ For scheduled runs, use **Settings → Secrets and variables → Actions → Var
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `TARGET_LANGUAGES` | `java,python3` | Comma-separated LeetCode slugs. See `LANGUAGES` in [the script](scripts/sync_leetcode.py) for all mappings. |
-| `LOOKBACK_LIMIT` | `20` | Positive number of recent attempts across **all** languages and statuses. Requests use pages of up to 20. |
+| `LOOKBACK_LIMIT` | `20` | Use `all` for full history or a positive number of recent attempts across **all** languages and statuses. Requests use pages of up to 20. |
 
-For a manual sync, open **Actions → LeetCode sync → Run workflow**, choose the automation branch, enter `target_language` and `lookback_limit`, then click **Run workflow**. The form defaults to `java,python3` and `20`. Nonempty inputs override repository variables for that run. Scheduled runs use the default automation branch. All triggers use the same configured destination. The previous singular `TARGET_LANGUAGE` repository variable is no longer used by the workflow.
+For a manual sync, open **Actions → LeetCode sync → Run workflow**, choose the automation branch, enter `target_language` and `lookback_limit`, then click **Run workflow**. The form defaults to `java,python3` and `all`. Nonempty inputs override repository variables for that run. Scheduled runs use the default automation branch. All triggers use the same configured destination. The previous singular `TARGET_LANGUAGE` repository variable is no longer used by the workflow.
 
-Increase the limit for an initial import, after missed runs, or if you submitted more than 20 attempts between polls. The script never scans beyond the requested window. Large imports can take time because requests are spaced at least 1.5 seconds apart.
+Use `all` for the first import and after missed runs. Workflow file pushes also scan all available history. Scheduled runs use the repository limit or 20. The log counts all attempts, distinct accepted problems overall and distinct accepted problems per language. A problem solved in both languages contributes one to the overall count and one to each language count. Large imports can take time because requests are spaced at least 1.5 seconds apart.
 
 ## Preview locally
 
@@ -74,11 +74,11 @@ Run the offline integration tests with `python -B -m unittest discover -s tests`
 
 Only exact `Accepted` matches in the selected language qualify. The script retrieves problem metadata and submission details, groups by frontend problem number within the language, and selects the greatest UTC timestamp, breaking ties by numeric submission ID. It commits those winners oldest first. A repeated ID or older submission creates no commit.
 
-For example, if you solved Two Sum in C++ on December 1, 8 and 14, a first import covering all three dates creates one file with the December 14 code. A December 15 wrong answer leaves it unchanged. A December 16 acceptance updates that same file. Older versions already committed remain in Git history.
+For example, if you solved Two Sum in Java on December 1, 8 and 14, a first import covering all three dates creates one file with the December 14 code. A December 15 wrong answer leaves it unchanged. A December 16 acceptance updates that same file. Older versions already committed remain in Git history.
 
-- The first sync of Two Sum creates `solutions/#1 - TwoSum.cpp` and updates the root `sync_state.json` in the same commit, titled `feat(leetcode): add #1 - TwoSum (cpp)`.
-- A later acceptance replaces that file in a `refactor(leetcode): update #1 - TwoSum (cpp)` commit. The message records both submission IDs. If the title changes, the old tracked filename is removed in that commit.
-- State is created on the first change and keyed by language and problem number. Keep it under version control. Languages sharing an extension, such as `python` and `python3`, need separate branches if they solve the same problem with the same filename.
+- The first sync of Two Sum creates `java/#1 - TwoSum.java` and updates the root `sync_state.json` in the same commit, titled `feat(leetcode): add #1 - TwoSum (java)`.
+- A later acceptance replaces that file in a `refactor(leetcode): update #1 - TwoSum (java)` commit. The message records both submission IDs. If the title changes, the old tracked filename is removed in that commit.
+- State is created on the first change and keyed by language and problem number. Keep it under version control. A Python 3 acceptance for the same problem is saved separately as `python3/#1 - TwoSum.py`.
 - Missing performance figures appear as `N/A`. Submission times are UTC in headers and commit bodies. Git commit dates reflect the sync time.
 
 ## Troubleshooting
