@@ -15,10 +15,10 @@ on:
         required: false
         default: 'java,python3'
       lookback_limit:
-        description: Number of recent submissions to scan
+        description: 'Use all for full history or enter a number of recent attempts'
         type: string
         required: false
-        default: '20'
+        default: 'all'
 
 permissions:
   contents: read
@@ -95,7 +95,7 @@ jobs:
           LEETCODE_SESSION: ${{ secrets.LEETCODE_SESSION }}
           LEETCODE_CSRF_TOKEN: ${{ secrets.LEETCODE_CSRF_TOKEN }}
           TARGET_LANGUAGE: ${{ inputs.target_language || vars.TARGET_LANGUAGES || 'java,python3' }}
-          LOOKBACK_LIMIT: ${{ inputs.lookback_limit || vars.LOOKBACK_LIMIT || '20' }}
+          LOOKBACK_LIMIT: ${{ inputs.lookback_limit || (github.event_name == 'push' && 'all') || vars.LOOKBACK_LIMIT || '20' }}
         run: python automation/scripts/sync_leetcode.py --destination destination
 
       - name: Push new solution commits
